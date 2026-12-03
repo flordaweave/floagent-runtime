@@ -47,6 +47,9 @@ const unsupported = (name: string): never => {
   );
 };
 
+// The runtime adds `resume_payload` and `trigger` (for example
+// `{ "kind": "direct_call", "direct_call": { "tool_id": "..." } }`) to the task context.
+// Include them in FLO_TASK_CONTEXT_JSON to exercise those paths locally.
 const taskContext = (): unknown => {
   const rawContext = process.env.FLO_TASK_CONTEXT_JSON;
   if (!rawContext || rawContext.trim() === "") {

@@ -56,6 +56,7 @@ Tool field behavior:
   - when `true`, the tool may be invoked explicitly through `/call <tool_id>`
   - it also makes the tool reachable from `flo.callTool(...)` even when the tool is outside the current selected-skill tool set
   - it does not automatically expose helper tools to the LLM
+  - it also makes the tool callable from the direct-call API, which runs it without any model (see "During `/call` execution")
 - `script_tools`
   - defaults to `[]`
   - declares helper tool ids callable from this tool through `flo.callTool(...)`
@@ -212,6 +213,12 @@ During `/call` execution:
 
 - `/call` lists tools whose manifests set `direct_call: true`
 - the external-app direct-call API uses the same `direct_call: true` gate
+- a direct call never involves the model on its own; only explicit runtime calls such as `flo.task.runSubagent`, `flo.task.spawn`, or `flo.task.spawnChildren` start model-backed work
+- a script invoked through the direct-call API may suspend (for example on `flo.task.waitForBatch` or `flo.task.waitForUserMessage`); on resume the script is re-entered from the start and the call completes with its result; a chat `/call` whose script suspends fails instead
+- if a direct-call suspension times out and the script does not handle the timeout, the call fails with `direct_call_suspension_timeout`
+- a direct call runs once: if the tool fails, the call fails with the tool's error, even when that error is marked retryable
+- the call's structured return value is the result external callers receive
+- `flo.task.getContext()` includes `trigger`; isolated API calls report `trigger.kind === "direct_call"` with `trigger.direct_call.tool_id`
 - running `/call <tool_id>` preserves the current selected-skill context for nested tool access
 - the called tool may always call itself
 - the called tool may also call globally available tools and tools listed in that tool manifest's own `script_tools`

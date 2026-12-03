@@ -114,11 +114,29 @@ declare module "flo:runtime" {
     [key: string]: FloJsonValue | undefined;
   }
 
+  type FloTaskTriggerKind = "manual" | "scheduled" | "webhook" | "direct_call";
+
+  interface FloDirectCallTrigger {
+    tool_id: string;
+    api_key_id?: string;
+  }
+
+  interface FloTaskTrigger {
+    kind: FloTaskTriggerKind;
+    schedule_id?: string;
+    scheduled_for?: string;
+    webhook_id?: string;
+    triggered_at?: string;
+    direct_call?: FloDirectCallTrigger;
+    [key: string]: FloJsonValue | FloDirectCallTrigger | undefined;
+  }
+
   interface FloTaskContext {
     resume_payload?: FloTaskResumePayload;
+    trigger?: FloTaskTrigger;
     join_required_recovery?: FloJsonValue;
     script_child_batch_defer_recovery?: FloJsonValue;
-    [key: string]: FloJsonValue | FloTaskResumePayload | undefined;
+    [key: string]: FloJsonValue | FloTaskResumePayload | FloTaskTrigger | undefined;
   }
 
   type FloProfileKind = "user" | "builtin";
