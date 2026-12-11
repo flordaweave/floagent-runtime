@@ -1538,17 +1538,17 @@ const taskProfileGet = async () => ({
   display_name: process.env.FLO_LOCAL_PROFILE_DISPLAY_NAME?.trim() || undefined,
 });
 
-const vaultGet = async (request: any) => {
+const lookupVaultMock = (api: string, request: any): unknown => {
   if (!request || typeof request !== "object" || Array.isArray(request)) {
-    throw new TypeError("flo.vault.get requires an object request");
+    throw new TypeError(`${api} requires an object request`);
   }
 
   const { scope, key } = request;
   if (scope !== "profile" && scope !== "shared") {
-    throw new TypeError("flo.vault.get scope must be `profile` or `shared`");
+    throw new TypeError(`${api} scope must be \`profile\` or \`shared\``);
   }
   if (typeof key !== "string" || key.trim() === "") {
-    throw new TypeError("flo.vault.get requires non-empty `key`");
+    throw new TypeError(`${api} requires non-empty \`key\``);
   }
 
   const mocks = loadVaultMocks();
@@ -1556,12 +1556,12 @@ const vaultGet = async (request: any) => {
     if (!Object.prototype.hasOwnProperty.call(mocks.profile, key)) {
       throw new Error(`No profile vault mock found for key "${key}"`);
     }
-    return String(mocks.profile[key]);
+    return mocks.profile[key];
   }
 
   const { scope_id: scopeId } = request;
   if (typeof scopeId !== "string" || scopeId.trim() === "") {
-    throw new TypeError("flo.vault.get requires non-empty `scope_id` for shared scope");
+    throw new TypeError(`${api} requires non-empty \`scope_id\` for shared scope`);
   }
   const sharedScope = mocks.shared[scopeId];
   if (!sharedScope || typeof sharedScope !== "object" || Array.isArray(sharedScope)) {
@@ -1570,7 +1570,89 @@ const vaultGet = async (request: any) => {
   if (!Object.prototype.hasOwnProperty.call(sharedScope, key)) {
     throw new Error(`No shared vault mock found for scope_id "${scopeId}" and key "${key}"`);
   }
-  return String(sharedScope[key]);
+  return sharedScope[key];
+};
+
+const vaultGet = async (request: any) => String(lookupVaultMock("flo.vault.get", request));
+
+type TotpMock = { secret: string; digits: number; period: number; algorithm: string };
+
+const decodeBase32 = (input: string): Buffer => {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const clean = input.replace(/[\s=-]/g, "").toUpperCase();
+  const bytes: number[] = [];
+  let buffer = 0;
+  let bits = 0;
+  for (const char of clean) {
+    const value = alphabet.indexOf(char);
+    if (value < 0) {
+      throw new Error("TOTP vault mock secret is not valid base32");
+    }
+    buffer = (buffer << 5) | value;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >> bits) & 0xff);
+    }
+  }
+  return Buffer.from(bytes);
+};
+
+const parseTotpMock = (raw: unknown): TotpMock | string => {
+  if (typeof raw === "string" && /^\d{6}(\d{2})?$/.test(raw)) {
+    return raw;
+  }
+  let fields: Record<string, unknown>;
+  if (typeof raw === "string" && raw.toLowerCase().startsWith("otpauth://")) {
+    const url = new URL(raw);
+    fields = Object.fromEntries(url.searchParams.entries());
+  } else if (isRecord(raw)) {
+    fields = raw;
+  } else {
+    throw new Error(
+      "TOTP vault mocks must be a fixed code, an otpauth:// URI, or { secret, digits?, period?, algorithm? }",
+    );
+  }
+  if (typeof fields.secret !== "string" || fields.secret.trim() === "") {
+    throw new Error("TOTP vault mock requires `secret`");
+  }
+  return {
+    secret: fields.secret,
+    digits: Number(fields.digits ?? 6),
+    period: Number(fields.period ?? 30),
+    algorithm: String(fields.algorithm ?? "SHA1").toLowerCase(),
+  };
+};
+
+// Mirrors flo.vault.totp: returns { code, expires_in, period } and waits for the
+// next period when the current code expires within min_validity_seconds.
+const vaultTotp = async (request: any) => {
+  const mock = parseTotpMock(lookupVaultMock("flo.vault.totp", request));
+  const minValidity = request.min_validity_seconds ?? 5;
+  if (!Number.isInteger(minValidity) || minValidity < 0) {
+    throw new TypeError("flo.vault.totp `min_validity_seconds` must be a non-negative integer");
+  }
+  const period = typeof mock === "string" ? 30 : mock.period;
+  const compute = () => {
+    const now = Math.floor(Date.now() / 1000);
+    const expiresIn = period - (now % period);
+    if (typeof mock === "string") {
+      return { code: mock, expires_in: expiresIn, period };
+    }
+    const counter = Buffer.alloc(8);
+    counter.writeBigUInt64BE(BigInt(Math.floor(now / period)));
+    const mac = crypto.createHmac(mock.algorithm, decodeBase32(mock.secret)).update(counter).digest();
+    const offset = mac[mac.length - 1] & 0x0f;
+    const binary = mac.readUInt32BE(offset) & 0x7fffffff;
+    const code = String(binary % 10 ** mock.digits).padStart(mock.digits, "0");
+    return { code, expires_in: expiresIn, period };
+  };
+  let result = compute();
+  if (result.expires_in < Math.min(minValidity, period - 1)) {
+    await new Promise<void>((resolve) => setTimeout(resolve, result.expires_in * 1000 + 250));
+    result = compute();
+  }
+  return result;
 };
 
 const getRuntimeConfig = async (key: unknown): Promise<string | undefined> => {
@@ -1597,6 +1679,7 @@ globalThis.__flo_runtime = {
   },
   vault: {
     get: vaultGet,
+    totp: vaultTotp,
   },
   state: {
     get: stateGet,

@@ -167,6 +167,20 @@ declare module "flo:runtime" {
 
   type FloVaultRequest = FloVaultProfileRequest | FloVaultSharedRequest;
 
+  type FloVaultTotpRequest = FloVaultRequest & {
+    /** Wait for the next period when the current code expires sooner than this. Defaults to 5. */
+    min_validity_seconds?: number;
+  };
+
+  interface FloVaultTotpCode {
+    /** The current 6- or 8-digit code. Redacted from logs and tool-result journals. */
+    code: string;
+    /** Whole seconds until the code expires. */
+    expires_in: number;
+    /** Code lifetime in seconds, usually 30. */
+    period: number;
+  }
+
   type FloStateScopeKind = "profile" | "session" | "task" | "shared";
 
   interface FloStateBindingRequestBase {
@@ -1665,6 +1679,8 @@ declare module "flo:runtime" {
     vault: {
       /** Fetch a vault secret value. Secrets are never exposed through manifests. */
       get(request: FloVaultRequest): Promise<string>;
+      /** Current code for a manifest-declared TOTP entry. The seed is never returned. */
+      totp(request: FloVaultTotpRequest): Promise<FloVaultTotpCode>;
     };
     /** Read and write manifest-declared state bindings. */
     state: {
