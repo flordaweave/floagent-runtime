@@ -14,6 +14,7 @@
 - [Task Tool State](task-tool-state.md)
 - [Dispatcher](dispatcher.md)
 - [Browser Automation](browser-automation.md)
+- [Services](services.md)
 - [Sub Agents](sub-agents.md)
 - [Durable Task DAGs And Named Steps](task-dags.md)
 - [Other APIs](other-apis.md)

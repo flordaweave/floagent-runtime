@@ -104,4 +104,6 @@ Use storage state helpers when your flow must resume after a handoff or action-n
 - Keep browser steps short and deterministic.
 - Use request capture for network observations instead of scraping low-level browser internals.
 
-Next: [Sub Agents](sub-agents.md)
+A browser session belongs to one task. To share a signed-in session between tasks, put it behind a [service](services.md).
+
+Next: [Services](services.md)

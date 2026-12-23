@@ -26,7 +26,9 @@ Optional fields include:
 - `state`
 - `requires_permissions`
 - `direct_call`
+- `sync_callable`
 - `script_tools`
+- `uses_services`
 
 Example:
 
@@ -57,11 +59,18 @@ Tool field behavior:
   - it also makes the tool reachable from `flo.callTool(...)` even when the tool is outside the current selected-skill tool set
   - it does not automatically expose helper tools to the LLM
   - it also makes the tool callable from the direct-call API, which runs it without any model (see "During `/call` execution")
+- `sync_callable`
+  - defaults to `false`; requires `direct_call: true`
+  - when `true`, external callers may also run the tool as a synchronous direct call, which returns the tool's output in the same HTTP response (see "During synchronous direct calls")
+  - set it only for short scripts that do not suspend, spawn child tasks, or run subagents
 - `script_tools`
   - defaults to `[]`
   - declares helper tool ids callable from this tool through `flo.callTool(...)`
   - these helpers are not automatically exposed to the LLM
   - these helpers are not listed by `/call` unless the helper tool also sets `direct_call: true`
+- `uses_services`
+  - defaults to `[]`
+  - declares the [services](services.md) this script tool may call through `flo.service.call(...)`
 - `requires_permissions`
   - defaults to `[]`
   - declares permission ids required before the tool is usable
@@ -97,6 +106,7 @@ Optional fields include:
 - `tools`
 - `script_tools`
 - `tool_definitions`
+- `services`
 - `requires_skills`
 - `requires_labels`
 - `requires_permissions`
@@ -148,6 +158,9 @@ Field behavior:
 - `tool_definitions`
   - declares inline tool manifests owned by the skill
   - inline tools are available to the selected skill without being repeated in `tools` or `script_tools`
+- `services`
+  - declares [services](services.md) that tasks can share; their methods run inline tools of this skill
+  - tools used by a service are hidden from the LLM and from `flo.callTool(...)`
 - `requires_permissions`
   - defaults to `[]`
   - declares permission ids required before the skill is visible or selectable
@@ -214,7 +227,7 @@ During `/call` execution:
 - `/call` lists tools whose manifests set `direct_call: true`
 - the external-app direct-call API uses the same `direct_call: true` gate
 - a direct call never involves the model on its own; only explicit runtime calls such as `flo.task.runSubagent`, `flo.task.spawn`, or `flo.task.spawnChildren` start model-backed work
-- a script invoked through the direct-call API may suspend (for example on `flo.task.waitForBatch` or `flo.task.waitForUserMessage`); on resume the script is re-entered from the start and the call completes with its result; a chat `/call` whose script suspends fails instead
+- a script invoked through the direct-call API may suspend (for example on `flo.task.waitForBatch`, `flo.task.waitForUserMessage` or `flo.service.call`); on resume the script is re-entered from the start and the call completes with its result; a chat `/call` whose script suspends fails instead
 - if a direct-call suspension times out and the script does not handle the timeout, the call fails with `direct_call_suspension_timeout`
 - a direct call runs once: if the tool fails, the call fails with the tool's error, even when that error is marked retryable
 - the call's structured return value is the result external callers receive
@@ -223,6 +236,18 @@ During `/call` execution:
 - the called tool may always call itself
 - the called tool may also call globally available tools and tools listed in that tool manifest's own `script_tools`
 - helper tools still remain hidden unless they are global, reachable through the selected skill set, or declared in the direct-call tool's own `script_tools`
+
+During synchronous direct calls:
+
+- only tools with both `direct_call: true` and `sync_callable: true` can be called this way
+- the call has no task: it runs once, and its result goes straight back to the caller
+- the tool must finish within the caller's deadline (at most 30 seconds by default) as well as its own `timeout_ms`
+- runtime APIs that need a task fail, and the call ends with `requires_async_task`: `flo.task.runSubagent`, `flo.task.spawn`, `flo.task.spawnChildren`, `flo.task.waitForBatch`, `flo.task.waitForUserMessage`, task-graph and task-step APIs, `flo.service.call`, and browser automation
+- a script that suspends also ends the call with `requires_async_task`
+- `flo.task.emitEvent` does nothing, because there is no task event stream
+- `flo.task.getContext()` returns `{ trigger: { kind: "sync_direct_call" } }`
+- task-scoped files are discarded when the call ends, and task- or session-scoped state is tied to that one call; use profile-scoped state for anything that must outlive the call
+- vault access, profile-scoped state, `fetch`, and `flo.callTool(...)` work as in any other call
 
 ## Permission Catalogs
 
@@ -363,12 +388,13 @@ Required fields:
 - `schedule_id`
 - `profile_channel`
 - `profile_external_user_id`
-- `user_message`
+- `user_message` (task schedules) or `direct_call` (sync direct-call schedules)
 - exactly one of `trigger` or `cron_expression`
 - `timezone`
 
 Optional fields:
 
+- `run_mode`
 - `context`
 - `target_agent_override`
 - `required_labels`
@@ -406,6 +432,36 @@ Behavior:
 - Managed schedules are read-only in the admin UI except for `Run now`.
 - `concurrency_policy` defaults to `allow` for compatibility. Use `forbid` to skip a trigger while an earlier run is queued, blocked, running, or suspended.
 - Succeeded, failed, and cancelled runs are terminal and do not prevent the next trigger.
+
+### Sync direct-call schedules
+
+Set `run_mode: sync_direct_call` to run one tool on each trigger instead of an agent task.
+The tool must set `direct_call: true` and `sync_callable: true` (see "During synchronous
+direct calls"):
+
+```yaml
+schedule_id: sync_inventory
+profile_channel: wecom
+profile_external_user_id: alice
+run_mode: sync_direct_call
+direct_call:
+  tool_id: inventory.sync
+  input:
+    warehouse: tor-1
+trigger:
+  kind: recurring
+  minutes_interval: 5
+timezone: America/Toronto
+```
+
+- `run_mode` defaults to `task`.
+- `direct_call.tool_id` is required; `direct_call.input` defaults to `{}`.
+- `user_message`, `selected_skill_ids`, `skip_skill_selection`, and `suspension_timeout` are rejected, because no task or model runs.
+- `concurrency_policy` has no effect: a run ends within the synchronous call deadline (under one minute), so runs never overlap.
+- `target_agent_override` and `required_labels` narrow which agents may run the call.
+- The call runs as the schedule's profile, so the profile needs the tool's `requires_permissions`.
+- Each trigger runs the tool at most once. A run that finds no free agent or passes its deadline is not retried; the next trigger runs as usual.
+- The schedule keeps its most recent run's status, duration, and error, but not the tool's output.
 
 For a non-overlapping five-minute email poller:
 

@@ -114,11 +114,15 @@ declare module "flo:runtime" {
     [key: string]: FloJsonValue | undefined;
   }
 
-  type FloTaskTriggerKind = "manual" | "scheduled" | "webhook" | "direct_call";
+  type FloTaskTriggerKind = "manual" | "scheduled" | "webhook" | "direct_call" | "service";
 
   interface FloDirectCallTrigger {
     tool_id: string;
     api_key_id?: string;
+  }
+
+  interface FloServiceTrigger {
+    service_id: string;
   }
 
   interface FloTaskTrigger {
@@ -128,7 +132,8 @@ declare module "flo:runtime" {
     webhook_id?: string;
     triggered_at?: string;
     direct_call?: FloDirectCallTrigger;
-    [key: string]: FloJsonValue | FloDirectCallTrigger | undefined;
+    service?: FloServiceTrigger;
+    [key: string]: FloJsonValue | FloDirectCallTrigger | FloServiceTrigger | undefined;
   }
 
   interface FloTaskContext {
@@ -565,6 +570,28 @@ declare module "flo:runtime" {
     batch: FloChildBatch;
     results: FloChildResult[];
     all_terminal: boolean;
+  }
+
+  interface FloServiceCallRequest<TInput = FloJsonValue> {
+    /** A service listed in the calling tool's `uses_services`. */
+    service: string;
+    method: string;
+    /** Identifies this call within the task. The same key always returns the same result. */
+    key: string;
+    input: TInput;
+    /** Covers queueing and execution. Defaults to 300000. */
+    timeout_ms?: number;
+  }
+
+  interface FloServiceCallResult<TOutput = FloJsonValue> {
+    /** Absent when the request was not accepted, for example because the queue is full. */
+    request_id?: string;
+    status: "succeeded" | "failed" | "timeout" | "cancelled";
+    /** Set when `status` is `succeeded`. */
+    output?: TOutput;
+    error?: FloStructuredError;
+    /** True when the handler started, so side effects are possible even without success. */
+    started: boolean;
   }
 
   interface FloTaskLimits {
@@ -1778,6 +1805,20 @@ declare module "flo:runtime" {
        */
       getBatchResults(request: FloGetBatchResultsRequest): Promise<FloGetBatchResultsResponse>;
     };
+    /** Send requests to services that other skills or tasks share. */
+    service: {
+      /**
+       * Call a service method and return its result.
+       *
+       * If the result takes long, the task suspends and the script starts again at its
+       * entrypoint, where the same `key` returns the stored result. Failures are returned, not
+       * thrown; the call throws only for misuse, such as an undeclared service or a key reused
+       * with different input. Make one call at a time.
+       */
+      call<TOutput = FloJsonValue, TInput = FloJsonValue>(
+        request: FloServiceCallRequest<TInput>,
+      ): Promise<FloServiceCallResult<TOutput>>;
+    };
     /** Claim, checkpoint, and settle per-subject dispatcher work for the current task. */
     dispatcher: {
       /** Add newly discovered subjects for a dispatcher without deleting prior state. */
@@ -1866,6 +1907,8 @@ declare module "flo:runtime" {
   export const task: FloRuntimeApi["task"];
   /** Dispatcher helpers exposed by the Flo runtime. */
   export const dispatcher: FloRuntimeApi["dispatcher"];
+  /** Service call helper exposed by the Flo runtime. */
+  export const service: FloRuntimeApi["service"];
   /** Tool invocation helper exposed by the Flo runtime. */
   export const callTool: FloRuntimeApi["callTool"];
   /** VFS-backed File helper exposed by the Flo runtime. */

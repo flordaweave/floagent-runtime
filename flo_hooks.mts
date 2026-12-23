@@ -3,6 +3,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { isDeepStrictEqual } from "node:util";
 import { registerHooks } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -947,6 +949,36 @@ const validateRuntimeConfigMocks = (value: unknown): Record<string, string> => {
   );
 };
 
+const validateServiceMocks = (value: unknown): Record<string, any> => {
+  const services = value ?? {};
+  if (!isRecord(services)) {
+    throw new Error("FLO_MOCKS_FILE `services` must be an object when provided");
+  }
+  const validateHandler = (handler: unknown, label: string) => {
+    if (!isRecord(handler) || ("script_file" in handler) === ("output" in handler)) {
+      throw new Error(`FLO_MOCKS_FILE ${label} must define exactly one of script_file or output`);
+    }
+    if ("script_file" in handler) {
+      requireNonEmptyString(
+        handler.script_file,
+        `FLO_MOCKS_FILE ${label}.script_file must be a non-empty string`,
+      );
+    }
+  };
+  for (const [serviceId, service] of Object.entries(services)) {
+    if (!isRecord(service) || !isRecord(service.methods)) {
+      throw new Error(`FLO_MOCKS_FILE services.${serviceId}.methods must be an object`);
+    }
+    if (service.on_start !== undefined) {
+      validateHandler(service.on_start, `services.${serviceId}.on_start`);
+    }
+    for (const [method, handler] of Object.entries(service.methods)) {
+      validateHandler(handler, `services.${serviceId}.methods.${method}`);
+    }
+  }
+  return services;
+};
+
 const loadMockFile = () => {
   if (loadedMockFile) {
     return cachedMockFile;
@@ -961,6 +993,7 @@ const loadMockFile = () => {
       vault: { profile: {}, shared: {} },
       stateBindings: [],
       state: emptyLocalStateScopes(),
+      services: {},
     };
     return cachedMockFile;
   }
@@ -1011,6 +1044,7 @@ const loadMockFile = () => {
     vault: { profile, shared: normalizedShared },
     stateBindings,
     state,
+    services: validateServiceMocks(parsed.services),
   };
   return cachedMockFile;
 };
@@ -1668,6 +1702,146 @@ const getRuntimeConfig = async (key: unknown): Promise<string | undefined> => {
 
 let activeLocalTaskStep = false;
 
+// Local services come from the `services` section of FLO_MOCKS_FILE. Handlers run in this
+// process, one at a time per service. Nothing suspends: a call waits until it settles.
+const insideServiceHandler = new AsyncLocalStorage<boolean>();
+const localServiceQueues = new Map<string, { ready?: Promise<void>; tail: Promise<unknown> }>();
+const localServiceCalls = new Map<string, { identity: unknown; result: Promise<unknown> }>();
+
+const assertOutsideServiceHandler = (name: string): void => {
+  if (insideServiceHandler.getStore()) {
+    throw new Error(`service_handler_unsupported: ${name} is unavailable in a service handler`);
+  }
+};
+
+const localServiceError = (code: string, message: string) => ({
+  code,
+  message,
+  retryable: false,
+  continuable: false,
+});
+
+const runLocalServiceHandler = async (handler: any, input: unknown): Promise<unknown> => {
+  if ("output" in handler) {
+    return cloneJsonValue(handler.output);
+  }
+  const file = path.resolve(path.dirname(loadMockFile().filePath), handler.script_file);
+  const module = await import(pathToFileURL(file).href);
+  const entrypoint = module[handler.entrypoint ?? "run"];
+  if (typeof entrypoint !== "function") {
+    throw new Error(`${handler.script_file} does not export ${handler.entrypoint ?? "run"}`);
+  }
+  const output = await insideServiceHandler.run(true, () => entrypoint(cloneJsonValue(input)));
+  if (output === undefined) {
+    // The runtime rejects this too.
+    throw new Error("script result is not JSON-serializable");
+  }
+  return cloneJsonValue(output);
+};
+
+const runLocalServiceCall = (
+  serviceId: string,
+  service: any,
+  handler: any,
+  input: unknown,
+  timeoutMs: number,
+): Promise<unknown> => {
+  const request_id = crypto.randomUUID();
+  const queue = localServiceQueues.get(serviceId) ?? { tail: Promise.resolve() };
+  localServiceQueues.set(serviceId, queue);
+  let started = false;
+  let expired = false;
+  const work = queue.tail.then(async () => {
+    if (expired) {
+      return undefined;
+    }
+    try {
+      if (service.on_start) {
+        queue.ready ??= runLocalServiceHandler(service.on_start, {}).then(() => undefined);
+        await queue.ready;
+      }
+      if (expired) {
+        return undefined;
+      }
+      started = true;
+      const output = await runLocalServiceHandler(handler, input);
+      return { request_id, status: "succeeded", output, started };
+    } catch (error) {
+      if (!started) {
+        // The next call starts the service again.
+        queue.ready = undefined;
+      }
+      const message = error instanceof Error ? error.message : String(error);
+      return {
+        request_id,
+        status: "failed",
+        error: localServiceError("script_execution", message),
+        started,
+      };
+    }
+  });
+  queue.tail = work;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      expired = true;
+      resolve({
+        request_id,
+        status: "timeout",
+        error: localServiceError("service_request_timeout", "the request's deadline passed"),
+        started,
+      });
+    }, timeoutMs);
+    void work.then((result) => {
+      clearTimeout(timer);
+      resolve(result);
+    });
+  });
+};
+
+const serviceCall = async (request: any) => {
+  assertOutsideServiceHandler("flo.service.call");
+  if (activeLocalTaskStep) {
+    throw new Error(
+      "flo.service.call cannot run inside flo.task.step; it is already durable under its own key",
+    );
+  }
+  const field = (name: string) =>
+    requireNonEmptyString(request?.[name], `flo.service.call requires non-empty \`${name}\``);
+  const serviceId = field("service");
+  const method = field("method");
+  const key = field("key");
+  const input = cloneJsonValue(request.input ?? null);
+  const timeoutMs = request.timeout_ms ?? 300_000;
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0) {
+    throw new TypeError("flo.service.call `timeout_ms` must be a positive integer");
+  }
+
+  const { services } = loadMockFile();
+  const service = Object.hasOwn(services, serviceId) ? services[serviceId] : undefined;
+  if (!service) {
+    throw new Error(
+      `flo.service.call: unknown service \`${serviceId}\`. Define it under \`services\` in FLO_MOCKS_FILE.`,
+    );
+  }
+  if (!Object.hasOwn(service.methods, method)) {
+    throw new Error(`flo.service.call: service \`${serviceId}\` has no method \`${method}\``);
+  }
+
+  const identity = { serviceId, method, input };
+  let call = localServiceCalls.get(key);
+  if (call && !isDeepStrictEqual(call.identity, identity)) {
+    throw new Error(
+      `service_call_key_conflict: key \`${key}\` was already used for a different call`,
+    );
+  }
+  if (!call) {
+    const result = runLocalServiceCall(serviceId, service, service.methods[method], input, timeoutMs);
+    call = { identity, result };
+    localServiceCalls.set(key, call);
+  }
+  return cloneJsonValue(await call.result);
+};
+
 globalThis.__flo_runtime = {
   sleep: async (ms: number) =>
     new Promise<void>((resolve) => {
@@ -1714,6 +1888,7 @@ globalThis.__flo_runtime = {
         idempotency_key: string;
       }) => unknown | Promise<unknown>,
     ) => {
+      assertOutsideServiceHandler("flo.task.step");
       if (typeof callback !== "function") {
         throw new TypeError("flo.task.step requires a callback function");
       }
@@ -1747,6 +1922,9 @@ globalThis.__flo_runtime = {
     completeSubject: async (_request: unknown) => unsupported("flo.dispatcher.completeSubject"),
     failSubject: async (_request: unknown) => unsupported("flo.dispatcher.failSubject"),
     releaseSubject: async (_request: unknown) => unsupported("flo.dispatcher.releaseSubject"),
+  },
+  service: {
+    call: serviceCall,
   },
   callTool: async (request: { tool_id: string; input: unknown }) => {
     const toolName = request?.tool_id;
@@ -1799,6 +1977,7 @@ export const vault = runtime.vault;
 export const state = runtime.state;
 export const task = runtime.task;
 export const dispatcher = runtime.dispatcher;
+export const service = runtime.service;
 export const callTool = runtime.callTool;
 export const file = runtime.file;
 export const fs = runtime.fs;

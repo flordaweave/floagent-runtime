@@ -23,6 +23,7 @@ It is useful for:
 - `flo.task.putToolState(...)`
 - `flo.task.getContext(...)`
 - `flo.task.emitEvent(...)`
+- `flo.service.call(...)` with local handlers or fixed outputs
 - browser smoke tests when `FLO_LOCAL_BROWSER=1`
 
 It is not a full runtime replica.
@@ -233,6 +234,35 @@ await flo.state.get({
 ```
 
 Shared local bindings must declare `scope_id` in `state_bindings`; the shim does not accept request-time `scope_id` for `flo.state.*`.
+
+## Mocking Services
+
+Use the `services` section of `FLO_MOCKS_FILE` to define the [services](services.md) your script calls:
+
+```json
+{
+  "services": {
+    "case_portal": {
+      "on_start": { "script_file": "./scripts/portal_sign_in.mts" },
+      "methods": {
+        "read_status": { "script_file": "./scripts/portal_read_status.mts" },
+        "add_note": { "output": { "ok": true } }
+      }
+    }
+  }
+}
+```
+
+Each handler defines one of:
+
+- `script_file`: a script to run, relative to the mocks file; `entrypoint` defaults to `run`
+- `output`: a fixed result, for testing a caller without the real service
+
+The shim does not read skill manifests, so it does not check `uses_services` or input schemas. It differs from the real runtime in a few other ways:
+
+- calls never suspend; they wait in the same process until they finish
+- keys are remembered only until the process exits
+- handlers share task state with the caller
 
 ## What Fails Fast In The Local Shim
 

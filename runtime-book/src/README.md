@@ -18,6 +18,7 @@ Use this book when you are building or maintaining skills. Use the internal `doc
 - how to structure bundle-level `*.prompts.yaml`
 - how to write TypeScript or JavaScript tools
 - how to call tools, store state, read vault secrets, emit debug events, and use browser automation
+- how to share a signed-in browser session or another exclusive resource between tasks
 - how to orchestrate child tasks with `flo.task.spawnChildren(...)`
 
 ## What This Book Does Not Cover
