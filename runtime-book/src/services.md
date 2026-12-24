@@ -250,6 +250,7 @@ Common error codes:
 | Code | Meaning |
 |---|---|
 | `script_execution` | The handler threw; its message is in `error.message` |
+| `invalid_tool_input` | The input does not match the method tool's `input_schema`; the handler did not run |
 | `service_request_timeout` | `timeout_ms` passed, in the queue or during the work |
 | `service_handler_timeout` | The handler exceeded its tool's `timeout_ms` |
 | `service_request_interrupted` | The service was lost during the request |

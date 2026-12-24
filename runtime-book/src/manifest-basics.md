@@ -229,6 +229,7 @@ During `/call` execution:
 - a direct call never involves the model on its own; only explicit runtime calls such as `flo.task.runSubagent`, `flo.task.spawn`, or `flo.task.spawnChildren` start model-backed work
 - a script invoked through the direct-call API may suspend (for example on `flo.task.waitForBatch`, `flo.task.waitForUserMessage` or `flo.service.call`); on resume the script is re-entered from the start and the call completes with its result; a chat `/call` whose script suspends fails instead
 - if a direct-call suspension times out and the script does not handle the timeout, the call fails with `direct_call_suspension_timeout`
+- the input is checked against the tool's `input_schema` first; input that does not match fails the call with `invalid_tool_input` and the script does not run; `default` values are not filled in, so apply them in the script
 - a direct call runs once: if the tool fails, the call fails with the tool's error, even when that error is marked retryable
 - the call's structured return value is the result external callers receive
 - `flo.task.getContext()` includes `trigger`; isolated API calls report `trigger.kind === "direct_call"` with `trigger.direct_call.tool_id`
@@ -240,6 +241,7 @@ During `/call` execution:
 During synchronous direct calls:
 
 - only tools with both `direct_call: true` and `sync_callable: true` can be called this way
+- the input is checked against `input_schema`, as for other direct calls
 - the call has no task: it runs once, and its result goes straight back to the caller
 - the tool must finish within the caller's deadline (at most 30 seconds by default) as well as its own `timeout_ms`
 - runtime APIs that need a task fail, and the call ends with `requires_async_task`: `flo.task.runSubagent`, `flo.task.spawn`, `flo.task.spawnChildren`, `flo.task.waitForBatch`, `flo.task.waitForUserMessage`, task-graph and task-step APIs, `flo.service.call`, and browser automation
