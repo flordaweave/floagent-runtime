@@ -178,7 +178,13 @@ const result = await flo.service.call<{ status: string | null }>({
 
 `timeout_ms` covers waiting in the queue as well as the work. It defaults to 5 minutes and is capped at 1 hour by default.
 
-If the result is not ready within a few seconds, the task suspends. When the result arrives, your script starts again from its entrypoint, and the same call returns the result. Anything before the call therefore runs twice. This is the same behavior as [`waitForBatch(...)`](sub-agents.md).
+If the result is not ready within a few seconds, the task suspends. When the result arrives, your script starts again from its entrypoint, and the same call returns the result. Code before the call can run more than once. This is the same behavior as [`waitForBatch(...)`](sub-agents.md).
+
+### Calling from a durable loop
+
+A [loop script](durable-loops.md#call-a-service) and its nested tools can call services. For a private helper, add it to the outer tool's [`script_tools`](nested-tool-calls.md) and put `uses_services` on the helper. A slow response suspends the entire attempt. On replay, the same task and checkpoint see the stored result. Even a caught wait takes precedence over the outer tool's decision. Subagents launched by the loop cannot call services.
+
+Use a deterministic key such as `"initial-status"` for each distinct read. Await calls in order. One attempt can accept 16 distinct keys across all services. A retry creates a fresh task with a new set of keys, so deduplicate writes in the handler using the loop's `iteration_id` and a stable item ID. Do expensive work such as a subagent review after the last service call.
 
 ### Choose A Key
 
@@ -257,8 +263,10 @@ Common error codes:
 | `service_queue_full` | Too many requests are waiting |
 | `service_input_too_large`, `service_output_too_large` | The input or output is over the size limit |
 | `service_unavailable` | The service or method is not in the active bundle |
+| `service_start_failed` | Service startup failed for a loop. Investigate the failure before resuming the loop |
+| `loop_service_request_limit` | A loop tried to exceed its per-attempt request limit |
 
-A failed `on_start` fails every waiting request with its error. It is not repeated automatically, because repeated failed sign-ins can lock an account. The next call starts the service again.
+A failed `on_start` fails waiting requests. Ordinary tasks receive the startup error and the next new call can start the service again. Affected loops pause automatically with `service_start_failed`, even if the script handles the failure. This prevents the loop from repeatedly attempting a failed sign-in.
 
 `call(...)` throws when the call itself is wrong, for example an undeclared service, an unknown method or a reused key.
 
@@ -267,7 +275,7 @@ A failed `on_start` fails every waiting request with its error. It is not repeat
 - Make one call at a time. Do not wrap calls in `Promise.all`: the first one to suspend ends the script.
 - Do not call a service inside `flo.task.step(...)`. The call is already durable under its own key.
 - Services are unavailable in synchronous direct calls, which end with `requires_async_task`.
-- If you run the calling tool through `flo.callTool(...)`, your script gets the status `suspended` when the service is slow. Call the service from the outer script instead.
+- In an ordinary task, a slow nested call through `flo.callTool(...)` returns `suspended` to the outer script. Call from the outer script to suspend that task. A durable loop propagates the wait automatically.
 - By default, an input can be up to 256 KiB and an output up to 512 KiB. For files, upload them with `media_push_base64` in the handler and return the `media_id`.
 - Inputs and outputs are stored. Never pass secrets through them; read secrets from the vault in the handler.
 
@@ -275,7 +283,7 @@ A failed `on_start` fails every waiting request with its error. It is not repeat
 
 A service can be lost while it handles a request, for example during a restart. `on_interrupt` decides what happens to that request:
 
-- `fail` (default): the caller gets `service_request_interrupted`. The handler never runs twice for the same key.
+- `fail` (default): the caller gets `service_request_interrupted`. The handler runs at most once for that key in the same calling task.
 - `retry`: a new service runs the handler once more. Use it only when running twice is safe, such as for reading.
 
 Requests that were still waiting are kept in both cases.

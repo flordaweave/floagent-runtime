@@ -1707,6 +1707,11 @@ let activeLocalTaskStep = false;
 const insideServiceHandler = new AsyncLocalStorage<boolean>();
 const localServiceQueues = new Map<string, { ready?: Promise<void>; tail: Promise<unknown> }>();
 const localServiceCalls = new Map<string, { identity: unknown; result: Promise<unknown> }>();
+// A local loop invocation models a single attempt. It waits inline, including
+// across services, and can replay any of the first 16 accepted keys.
+const loopMaxServiceRequests = 16;
+let localLoopServiceTail: Promise<unknown> = Promise.resolve();
+let localLoopStartFailed = false;
 
 const assertOutsideServiceHandler = (name: string): void => {
   if (insideServiceHandler.getStore()) {
@@ -1745,6 +1750,7 @@ const runLocalServiceCall = (
   handler: any,
   input: unknown,
   timeoutMs: number,
+  loop: boolean,
 ): Promise<unknown> => {
   const request_id = crypto.randomUUID();
   const queue = localServiceQueues.get(serviceId) ?? { tail: Promise.resolve() };
@@ -1772,10 +1778,14 @@ const runLocalServiceCall = (
         queue.ready = undefined;
       }
       const message = error instanceof Error ? error.message : String(error);
+      const failedStart = loop && !started;
+      if (failedStart && !expired) localLoopStartFailed = true;
       return {
         request_id,
         status: "failed",
-        error: localServiceError("script_execution", message),
+        error: failedStart
+          ? localServiceError("service_start_failed", "Service startup failed")
+          : localServiceError("script_execution", message),
         started,
       };
     }
@@ -1835,7 +1845,22 @@ const serviceCall = async (request: any) => {
     );
   }
   if (!call) {
-    const result = runLocalServiceCall(serviceId, service, service.methods[method], input, timeoutMs);
+    const context = taskContext() as { trigger?: { kind?: string } } | null;
+    const loop = context?.trigger?.kind === "loop";
+    if (loop && localServiceCalls.size >= loopMaxServiceRequests) {
+      return {
+        status: "failed", started: false,
+        error: localServiceError("loop_service_request_limit", "Too many service requests in one loop attempt"),
+      };
+    }
+    const execute = () => {
+      if (loop && localLoopStartFailed) {
+        return { status: "failed", started: false, error: localServiceError("service_start_failed", "Service startup failed") };
+      }
+      return runLocalServiceCall(serviceId, service, service.methods[method], input, timeoutMs, loop);
+    };
+    const result = loop ? localLoopServiceTail.then(execute) : Promise.resolve(execute());
+    if (loop) localLoopServiceTail = result;
     call = { identity, result };
     localServiceCalls.set(key, call);
   }
