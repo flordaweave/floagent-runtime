@@ -1863,6 +1863,26 @@ globalThis.__flo_runtime = {
     append: stateAppend,
     delete: stateDelete,
   },
+  loop: {
+    getContext: async () => {
+      const context = taskContext() as { trigger?: { kind?: string }; _flo_loop?: unknown } | null;
+      if (context?.trigger?.kind !== "loop" || !context._flo_loop) {
+        throw new Error("flo.loop.getContext requires a durable loop run");
+      }
+      return context._flo_loop;
+    },
+    continueAfter: ({ seconds, checkpoint, changed }: { seconds?: number; checkpoint: unknown; changed: boolean }) => {
+      if (seconds !== undefined && (!Number.isInteger(seconds) || seconds < 1 || seconds > 31536000)) {
+        throw new TypeError("flo.loop.continueAfter requires a delay of 1 to 31536000 seconds");
+      }
+      if (typeof changed !== "boolean" || checkpoint === undefined) {
+        throw new TypeError("flo.loop.continueAfter requires checkpoint and boolean changed");
+      }
+      const decision = { action: "continue", checkpoint, changed };
+      return seconds === undefined ? decision : { ...decision, seconds };
+    },
+    finish: () => ({ action: "finish" }),
+  },
   task: {
     limits: {
       maxSpawnChildren: floTaskMaxSpawnChildren,
@@ -1975,6 +1995,7 @@ export const getRuntimeConfig = runtime.getRuntimeConfig;
 export const time = runtime.time;
 export const vault = runtime.vault;
 export const state = runtime.state;
+export const loop = runtime.loop;
 export const task = runtime.task;
 export const dispatcher = runtime.dispatcher;
 export const service = runtime.service;

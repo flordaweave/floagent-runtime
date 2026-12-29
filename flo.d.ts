@@ -114,7 +114,7 @@ declare module "flo:runtime" {
     [key: string]: FloJsonValue | undefined;
   }
 
-  type FloTaskTriggerKind = "manual" | "scheduled" | "webhook" | "direct_call" | "service";
+  type FloTaskTriggerKind = "manual" | "scheduled" | "webhook" | "direct_call" | "service" | "loop";
 
   interface FloDirectCallTrigger {
     tool_id: string;
@@ -135,6 +135,18 @@ declare module "flo:runtime" {
     service?: FloServiceTrigger;
     [key: string]: FloJsonValue | FloDirectCallTrigger | FloServiceTrigger | undefined;
   }
+
+  interface FloLoopContext<T = FloJsonValue> {
+    loop_id: string;
+    /** Stable for retries of the same logical iteration. */
+    iteration_id: string;
+    attempt: number;
+    checkpoint: T;
+    default_delay_seconds: number;
+  }
+
+  type FloLoopContinuation = { checkpoint: FloJsonValue; changed: boolean; seconds?: number };
+  type FloLoopDecision = ({ action: "continue" } & FloLoopContinuation) | { action: "finish" };
 
   interface FloTaskContext {
     resume_payload?: FloTaskResumePayload;
@@ -1726,6 +1738,12 @@ declare module "flo:runtime" {
       /** Delete one value from a state binding. */
       delete(request: FloStateDeleteRequest): Promise<{ ok: boolean; conflict_revision?: string }>;
     };
+    /** Return a decision from the outer loop tool. No timer runs in the script. */
+    loop: {
+      getContext<T = FloJsonValue>(): Promise<FloLoopContext<T>>;
+      continueAfter(request: FloLoopContinuation): FloLoopDecision;
+      finish(): FloLoopDecision;
+    };
     /** Access task context, task events, and child-task orchestration. */
     task: {
       /** Runtime limits for task orchestration helpers. */
@@ -1903,6 +1921,8 @@ declare module "flo:runtime" {
   export const vault: FloRuntimeApi["vault"];
   /** State binding helpers exposed by the Flo runtime. */
   export const state: FloRuntimeApi["state"];
+  /** Context and decisions for one durable loop iteration. */
+  export const loop: FloRuntimeApi["loop"];
   /** Durable task helpers exposed by the Flo runtime. */
   export const task: FloRuntimeApi["task"];
   /** Dispatcher helpers exposed by the Flo runtime. */

@@ -22,6 +22,7 @@ It is useful for:
 - `flo.task.getToolState(...)`
 - `flo.task.putToolState(...)`
 - `flo.task.getContext(...)`
+- [Durable loop context and decisions](durable-loops.md#check-a-pass-locally)
 - `flo.task.emitEvent(...)`
 - `flo.service.call(...)` with local handlers or fixed outputs
 - browser smoke tests when `FLO_LOCAL_BROWSER=1`

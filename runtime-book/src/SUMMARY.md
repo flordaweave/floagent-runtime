@@ -16,5 +16,6 @@
 - [Browser Automation](browser-automation.md)
 - [Services](services.md)
 - [Sub Agents](sub-agents.md)
+- [Durable Loops](durable-loops.md)
 - [Durable Task DAGs And Named Steps](task-dags.md)
 - [Other APIs](other-apis.md)
