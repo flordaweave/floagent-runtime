@@ -4,6 +4,8 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { URL } from "node:url";
+import { SessionPages } from "./session-pages.js";
+import { WorkerError } from "./worker-error.js";
 
 function parsePositiveInt(rawValue, fallback) {
   const parsed = Number.parseInt(rawValue ?? "", 10);
@@ -72,16 +74,6 @@ function spawnManagedProcess(command, args, options = {}) {
     }
   });
   return child;
-}
-
-class WorkerError extends Error {
-  constructor(code, message, options = {}) {
-    super(message);
-    this.name = "WorkerError";
-    this.code = code;
-    this.retryable = Boolean(options.retryable);
-    this.statusCode = options.statusCode || 500;
-  }
 }
 
 function sendJson(res, statusCode, payload) {
@@ -278,7 +270,7 @@ export function createPlaywrightWorker(options = {}) {
   const handoffTtlMs = options.handoffTtlMs ?? defaultHandoffTtlMs;
   const maxContextsPerBrowser =
     options.maxContextsPerBrowser ?? defaultMaxContextsPerBrowser;
-  let chromiumImpl = options.chromiumImpl ?? null;
+  let startingContexts = 0;
 
   const state = {
     browser: null,
@@ -407,9 +399,6 @@ export function createPlaywrightWorker(options = {}) {
     }
     clearSessionHandoff(session);
     cleanupRequestCaptures(session, "invalidated");
-    if (session.requestCaptureListener) {
-      session.page.off("request", session.requestCaptureListener);
-    }
     try {
       await session.context.close();
     } catch {
@@ -430,61 +419,41 @@ export function createPlaywrightWorker(options = {}) {
     await Promise.all(sessions.map((session) => closeSession(session)));
   }
 
-  async function ensureBrowser() {
-    if (state.browser) {
-      return state.browser;
-    }
-    if (!state.browserPromise) {
-      if (!chromiumImpl) {
-        ({ chromium: chromiumImpl } = await import("playwright"));
-      }
-      await ensureVncRuntime();
-      state.browserPromise = chromiumImpl
-        .launch({
-          headless,
-          env: vncEnabled ? { ...process.env, DISPLAY: displayId } : process.env,
-          args: ["--remote-debugging-address=0.0.0.0", "--remote-debugging-port=9222"],
-        })
-        .then((browser) => {
-          state.browser = browser;
-          browser.on("disconnected", () => {
-            void handleBrowserDisconnect(browser);
-          });
-          return browser;
-        })
-        .catch((error) => {
-          state.browserPromise = null;
-          throw error;
-        })
-        .finally(() => {
-          state.browserPromise = null;
-        });
-    }
-    return state.browserPromise;
+  async function launchBrowser() {
+    const chromium = options.chromiumImpl ?? (await import("playwright")).chromium;
+    await ensureVncRuntime();
+    const browser = await chromium.launch({
+      headless,
+      env: vncEnabled ? { ...process.env, DISPLAY: displayId } : process.env,
+      args: ["--remote-debugging-address=0.0.0.0", "--remote-debugging-port=9222"],
+    });
+    state.browser = browser;
+    browser.on("disconnected", () => {
+      void handleBrowserDisconnect(browser);
+    });
+    return browser;
   }
 
-  function isBrowserClosedError(error, initialGeneration) {
-    if (state.browserGeneration !== initialGeneration) {
-      return true;
-    }
-    if (!(error instanceof Error)) {
-      return false;
-    }
-    const haystack = `${error.name} ${error.message}`.toLowerCase();
-    return (
-      haystack.includes("target page, context or browser has been closed") ||
-      haystack.includes("browser has been closed") ||
-      haystack.includes("target closed") ||
-      haystack.includes("target crashed") ||
-      haystack.includes("browser closed")
-    );
+  function ensureBrowser() {
+    if (state.browser) return state.browser;
+    // Share startup before the first await, including the import and VNC boot.
+    state.browserPromise ??= launchBrowser().finally(() => {
+      state.browserPromise = null;
+    });
+    return state.browserPromise;
   }
 
   function classifyError(error, initialGeneration) {
     if (error instanceof WorkerError) {
       return error;
     }
-    if (isBrowserClosedError(error, initialGeneration)) {
+    const message = error instanceof Error ? `${error.name} ${error.message}` : "";
+    const disconnected = state.browserGeneration !== initialGeneration;
+    const targetClosed = /target page, context or browser has been closed|target closed/i.test(message);
+    if (targetClosed && !disconnected && state.browser?.isConnected()) {
+      return new WorkerError("page_closed", "The page closed during the command");
+    }
+    if (disconnected || targetClosed || /browser has been closed|target crashed|browser closed/i.test(message)) {
       return new WorkerError(
         "browser_instance_crashed",
         "Browser instance crashed or disconnected. Retry the request.",
@@ -556,32 +525,44 @@ export function createPlaywrightWorker(options = {}) {
   async function createSession(identity, storageState) {
     const existing = getSession(identity);
     if (existing) {
+      // A script or a human can close the final tab outside close_page.
+      if (!existing.page) await existing.context.newPage();
       return existing;
     }
-    if (state.sessions.size >= maxContextsPerBrowser) {
+    if (state.sessions.size + startingContexts >= maxContextsPerBrowser) {
       throw new WorkerError(
         "context_limit_reached",
         `Browser instance already has ${maxContextsPerBrowser} active contexts`,
         { statusCode: 409 },
       );
     }
-    const browser = await ensureBrowser();
-    const context = await browser.newContext(storageState ? { storageState } : {});
-    const page = await context.newPage();
+    startingContexts += 1;
+    let context;
+    let page;
+    try {
+      const browser = await ensureBrowser();
+      context = await browser.newContext(storageState ? { storageState } : {});
+      page = await context.newPage();
+    } catch (error) {
+      await context?.close().catch(() => {});
+      throw error;
+    } finally {
+      startingContexts -= 1;
+    }
     const session = {
       key: identity.key,
       taskId: identity.taskId,
       sessionId: identity.sessionId,
       context,
-      page,
+      pages: new SessionPages(context, page, (request) => {
+        void handleSessionRequestCapture(session, request);
+      }),
+      get page() {
+        return this.pages.current;
+      },
       handoff: null,
       requestCaptures: new Map(),
-      requestCaptureListener: null,
     };
-    session.requestCaptureListener = (request) => {
-      void handleSessionRequestCapture(session, request);
-    };
-    page.on("request", session.requestCaptureListener);
     state.sessions.set(identity.key, session);
     return session;
   }
@@ -862,6 +843,14 @@ export function createPlaywrightWorker(options = {}) {
       case "click":
         await session.page.locator(command.selector).click();
         return { current_url: await currentUrl(session) };
+      case "wait_for_popup":
+        return session.pages.waitForPopup(command);
+      case "list_pages":
+        return session.pages.list();
+      case "switch_page":
+        return session.pages.switchTo(command.page_id);
+      case "close_page":
+        return session.pages.close(command.page_id);
       case "press":
         await session.page.locator(command.selector).press(command.key);
         return { current_url: await currentUrl(session) };
@@ -1187,8 +1176,17 @@ export function createPlaywrightWorker(options = {}) {
     }
   });
 
-  server.on("close", () => {
-    stopVncRuntime();
+  server.once("close", async () => {
+    // In local Node mode, Playwright's child process keeps the skill alive
+    // after the HTTP server closes. Shut it down before stopping the display.
+    try {
+      const browser = state.browser ?? await state.browserPromise;
+      await browser?.close();
+    } catch {
+      // Startup may have failed or Chromium may have already disconnected.
+    } finally {
+      stopVncRuntime();
+    }
   });
 
   return { server, state };

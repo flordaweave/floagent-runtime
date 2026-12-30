@@ -19,6 +19,10 @@ Use `flo.browser` to drive a host-managed browser session from a script tool.
 - `reload`
 - `fill`
 - `click`
+- `wait_for_popup`
+- `list_pages`
+- `switch_page`
+- `close_page`
 - `press`
 - `select`
 - `set_input_files`
@@ -42,6 +46,44 @@ const shot = await flo.browser.run({
   full_page: true,
 });
 ```
+
+## Popups and Tabs
+
+A regular `click` keeps the current page selected, even when it opens a window or tab. To click a link and work in the new page, use `wait_for_popup` with a selector. The command selects the popup as soon as it opens. Wait for a specific element if the page still needs to load.
+
+```ts
+const { value: popup } = await flo.browser.run({
+  type: "wait_for_popup",
+  selector: "#open-report",
+  timeout_ms: 10_000,
+});
+
+try {
+  await flo.browser.run({ type: "wait_for", selector: "#report", timeout_ms: 10_000 });
+  const report = await flo.browser.run({ type: "extract", selector: "#report" });
+} finally {
+  await flo.browser.run({ type: "close_page", page_id: popup.page_id });
+}
+```
+
+If a previous action already triggered the popup, omit `selector`. The command selects the oldest open, unclaimed popup from the current page, or waits for the next one. With a selector it ignores earlier popups.
+
+The timeout covers the click and the wait together and defaults to 30 seconds. Use 1 to 60,000 milliseconds. A `popup_timed_out` error identifies whether the click or the wait timed out. If the click succeeded, check `list_pages` for a late popup before clicking again. If the popup closed before it could be selected, `wait_for_popup` returns a `page_closed` error.
+
+```ts
+const { value: before } = await flo.browser.run({ type: "list_pages" });
+await flo.browser.run({ type: "press", selector: "#details", key: "Enter" });
+await flo.browser.run({ type: "wait_for_popup" });
+
+// Return to the original tab and keep the details open for later.
+await flo.browser.run({ type: "switch_page", page_id: before.active_page_id });
+const { value: { pages } } = await flo.browser.run({ type: "list_pages" });
+```
+
+- `list_pages` returns `value.active_page_id` and `value.pages` in opening order. Each page has a `page_id`, `url` and nullable `opener_page_id`. The other three commands return the resulting active page in `value`.
+- `close_page` requires an explicit ID. Closing the active page returns to its opener or the oldest remaining page. A popup that closes itself follows the same rule. The command refuses to close the last page.
+- Pages in a session share cookies. Page IDs last only for the live session. After importing storage state or recreating a session, use `list_pages` to get fresh IDs.
+- Request capture follows the active page. Background requests and requests made before you select the popup are excluded.
 
 ## Uploading Files
 

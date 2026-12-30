@@ -682,6 +682,35 @@ declare module "flo:runtime" {
     selector: string;
   }
 
+  type FloBrowserPage = {
+    /** Opaque ID valid only while this page and browser session are live. */
+    page_id: string;
+    opener_page_id: string | null;
+    url: string;
+  };
+
+  interface FloBrowserWaitForPopupCommand {
+    type: "wait_for_popup";
+    /** Click this selector and wait for a new popup. Omit to claim a pending or future popup. */
+    selector?: string;
+    /** Total time for the click and popup, in milliseconds. Defaults to 30000. */
+    timeout_ms?: number;
+  }
+
+  interface FloBrowserListPagesCommand {
+    type: "list_pages";
+  }
+
+  interface FloBrowserSwitchPageCommand {
+    type: "switch_page";
+    page_id: string;
+  }
+
+  interface FloBrowserClosePageCommand {
+    type: "close_page";
+    page_id: string;
+  }
+
   interface FloBrowserPressCommand {
     type: "press";
     selector: string;
@@ -736,6 +765,10 @@ declare module "flo:runtime" {
     | FloBrowserReloadCommand
     | FloBrowserFillCommand
     | FloBrowserClickCommand
+    | FloBrowserWaitForPopupCommand
+    | FloBrowserListPagesCommand
+    | FloBrowserSwitchPageCommand
+    | FloBrowserClosePageCommand
     | FloBrowserPressCommand
     | FloBrowserSelectCommand
     | FloBrowserSetInputFilesCommand
@@ -1893,6 +1926,16 @@ declare module "flo:runtime" {
     };
     /** Drive a host-managed Playwright browser session. */
     browser: {
+      /** List live pages in opening order without changing the active page. */
+      run(
+        command: FloBrowserListPagesCommand,
+        options?: FloBrowserSessionOptions,
+      ): Promise<{ current_url: string; value: { active_page_id: string; pages: FloBrowserPage[] } }>;
+      /** Select a popup, switch pages, or close a page. Returns the resulting active page. */
+      run(
+        command: FloBrowserWaitForPopupCommand | FloBrowserSwitchPageCommand | FloBrowserClosePageCommand,
+        options?: FloBrowserSessionOptions,
+      ): Promise<{ current_url: string; value: FloBrowserPage }>;
       /** Run a single browser command in the current task browser session. */
       run(
         command: FloBrowserCommand,

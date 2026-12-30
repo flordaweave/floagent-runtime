@@ -116,6 +116,7 @@ class FakePage extends EventEmitter {
     this.clicks = [];
     this.keys = [];
     this.focusCount = 0;
+    this.closed = false;
   }
 
   async beforeOperation(kind) {
@@ -185,6 +186,22 @@ class FakePage extends EventEmitter {
     this.focusCount += 1;
   }
 
+  isClosed() {
+    return this.closed;
+  }
+
+  async openPopup(url) {
+    const child = await this.context.newPage();
+    child.urlValue = url;
+    this.emit("popup", child);
+    return child;
+  }
+
+  async close() {
+    this.closed = true;
+    this.emit("close");
+  }
+
   async evaluate(pageFunction, arg) {
     await this.beforeOperation("evaluate");
     const previousDocument = globalThis.document;
@@ -232,12 +249,12 @@ class FakePage extends EventEmitter {
   }
 }
 
-class FakeContext {
+class FakeContext extends EventEmitter {
   constructor(browser, options = {}) {
+    super();
     this.browser = browser;
     this.options = options;
     this.closed = false;
-    this.page = new FakePage(this);
     this.closeCount = 0;
   }
 
@@ -245,7 +262,9 @@ class FakeContext {
     if (this.browser.disconnected) {
       throw new Error("Target page, context or browser has been closed");
     }
-    return this.page;
+    const page = new FakePage(this);
+    this.emit("page", page);
+    return page;
   }
 
   async close() {
@@ -265,6 +284,14 @@ class FakeBrowser extends EventEmitter {
     this.disconnected = false;
     this.disconnectOnNextOperation = false;
     this.hooks = {};
+  }
+
+  isConnected() {
+    return !this.disconnected;
+  }
+
+  async close() {
+    this.disconnect();
   }
 
   async newContext(options = {}) {
@@ -373,6 +400,74 @@ test("reuses one browser across multiple sessions", async () => {
   }
 });
 
+test("closing the worker shuts down Chromium with open popups", async () => {
+  const worker = await startWorker();
+  try {
+    await postJson(worker.baseUrl, "/v1/session/start", { task_id: "a", session_id: "s" });
+    const session = worker.state.sessions.get("a:s");
+    await session.page.openPopup("https://example.com/report");
+  } finally {
+    await worker.close();
+  }
+  assert.equal(worker.browsers[0].isConnected(), false);
+  assert.equal(worker.browsers[0].contexts[0].closed, true);
+  assert.equal(worker.state.sessions.size, 0);
+});
+
+test("concurrent cold starts share one launch and reserve context capacity", { timeout: 5000 }, async (t) => {
+  const boot = deferred();
+  const browser = new FakeBrowser();
+  let launches = 0;
+  const worker = await startWorker({
+    maxContextsPerBrowser: 2,
+    chromiumImpl: {
+      async launch() {
+        launches += 1;
+        await boot.promise;
+        return browser;
+      },
+    },
+  });
+  t.after(() => {
+    boot.resolve();
+    return worker.close();
+  });
+  const starts = ["a", "b", "c"].map((id) =>
+    postJson(worker.baseUrl, "/v1/session/start", { task_id: id, session_id: id }),
+  );
+  // The over-capacity request is rejected even while the others are starting.
+  const first = await Promise.race(starts);
+  boot.resolve();
+  assert.equal(first.body.error.code, "context_limit_reached");
+  const responses = await Promise.all(starts);
+  assert.deepEqual(responses.map((r) => r.response.status).sort(), [200, 200, 409]);
+  assert.equal(launches, 1);
+  assert.equal(browser.contexts.length, 2);
+});
+
+test("a failed first page closes its context and leaves the slot reusable", async (t) => {
+  const worker = await startWorker({
+    maxContextsPerBrowser: 1,
+    browserHook(browser) {
+      const newContext = browser.newContext.bind(browser);
+      browser.newContext = async () => {
+        const context = await newContext();
+        if (browser.contexts.length === 1) {
+          context.newPage = async () => { throw new Error("initial page failed"); };
+        }
+        return context;
+      };
+    },
+  });
+  t.after(() => worker.close());
+  const identity = { task_id: "a", session_id: "s" };
+  const first = await postJson(worker.baseUrl, "/v1/session/start", identity);
+  assert.equal(first.body.error.message, "initial page failed");
+  assert.equal(worker.browsers[0].contexts[0].closed, true);
+  const retry = await postJson(worker.baseUrl, "/v1/session/start", identity);
+  assert.equal(retry.response.status, 200);
+});
+
 test("enforces max contexts per browser instance", async () => {
   const worker = await startWorker({ maxContextsPerBrowser: 1 });
   try {
@@ -453,6 +548,159 @@ test("session focus brings the requested page to front", async () => {
   } finally {
     await worker.close();
   }
+});
+
+async function startPageSession(t) {
+  const worker = await startWorker();
+  t.after(() => worker.close());
+  const identity = { task_id: "task-a", session_id: "session-a" };
+  const post = async (command, who = identity) =>
+    (await postJson(worker.baseUrl, "/v1/commands", { ...who, command })).body;
+  const run = async (command) => {
+    const body = await post(command);
+    assert.equal(body.status, "ok", JSON.stringify(body));
+    return body.result;
+  };
+  const mainId = (await run({ type: "list_pages" })).value.active_page_id;
+  const session = worker.state.sessions.get("task-a:session-a");
+  return { worker, session, identity, main: session.page, mainId, run, post };
+}
+
+test("popup commands share a session, move request capture, and isolate page IDs", async (t) => {
+  const { worker, session, identity, main, mainId, run, post } = await startPageSession(t);
+  const url = "https://example.com/api";
+  const capture = await run({ type: "start_request_capture", matchers: [{ url }] });
+  worker.browsers[0].hooks.beforeOperation = async ({ kind, page }) => {
+    if (kind === "click") await page.openPopup("https://example.com/login");
+  };
+  const { value: child } = await run({ type: "wait_for_popup", selector: "#login" });
+  assert.equal(child.opener_page_id, mainId);
+  assert.deepEqual(main.clicks, ["#login"]);
+  assert.equal(child.url, "https://example.com/login");
+  assert.equal((await run({ type: "list_pages" })).value.active_page_id, child.page_id);
+  await run({ type: "fill", selector: "#name", value: "Alice" });
+  assert.equal(session.page.values.get("#name"), "Alice");
+  assert.equal(main.values.size, 0);
+  main.emitRequest({ url });
+  session.page.emitRequest({ url, method: "POST" });
+  const collected = await run({
+    type: "collect_captured_requests", capture_id: capture.value.capture_id, timeout_ms: 100,
+  });
+  assert.deepEqual(collected.value.captures.map((r) => r.method), ["POST"]);
+
+  const switchChild = { type: "switch_page", page_id: child.page_id };
+  const other = await post(switchChild, { ...identity, task_id: "task-b" });
+  assert.equal(other.error.code, "page_not_found");
+  assert.equal((await run({ type: "switch_page", page_id: mainId })).current_url, "about:blank");
+  assert.equal((await run(switchChild)).current_url, child.url);
+  const closed = await run({ type: "close_page", page_id: child.page_id });
+  assert.equal(closed.value.page_id, mainId);
+  assert.equal(main.listenerCount("request"), 1);
+  assert.equal((await post(switchChild)).error.code, "page_not_found");
+  await postJson(worker.baseUrl, "/v1/storage-state/import", {
+    ...identity, state: { cookies: [], origins: [] },
+  });
+  assert.equal((await post({ type: "switch_page", page_id: mainId })).error.code, "page_not_found");
+});
+
+test("popup waits select only unclaimed children of the opener and skip old ones for clicks", async (t) => {
+  const { worker, session, main, mainId, run } = await startPageSession(t);
+  const first = await main.openPopup("https://example.com/first");
+  const second = await main.openPopup("https://example.com/second");
+  assert.equal(session.page, main);
+  worker.browsers[0].hooks.beforeOperation = async ({ kind, page }) => {
+    if (kind === "click") await page.openPopup("https://example.com/new");
+  };
+  const popup = (await run({ type: "wait_for_popup", selector: "#new" })).value;
+  assert.equal(popup.url, "https://example.com/new");
+  const nested = await session.page.openPopup("https://example.com/nested");
+  assert.equal((await run({ type: "wait_for_popup" })).value.opener_page_id, popup.page_id);
+  await nested.close();
+  assert.equal((await run({ type: "list_pages" })).value.active_page_id, popup.page_id);
+  await session.page.close();
+  assert.equal(session.page, main);
+  assert.equal((await run({ type: "wait_for_popup" })).current_url, first.url());
+  await run({ type: "switch_page", page_id: mainId });
+  assert.equal((await run({ type: "wait_for_popup" })).current_url, second.url());
+  await first.close();
+  assert.equal(session.page, second);
+  assert.equal(first.listenerCount("request"), 0);
+  assert.equal(first.listenerCount("popup"), 0);
+});
+
+test("page commands validate input and recover after the last tab closes externally", async (t) => {
+  const { session, main, mainId, run, post } = await startPageSession(t);
+  for (const command of [
+    { type: "switch_page" }, { type: "close_page", page_id: " " },
+    { type: "wait_for_popup", selector: "" }, { type: "wait_for_popup", timeout_ms: 0 },
+    { type: "wait_for_popup", timeout_ms: 60_001 },
+  ]) {
+    assert.equal((await post(command)).error.code, "invalid_request");
+  }
+  assert.equal((await post({ type: "close_page", page_id: mainId })).error.code, "last_page");
+  const tab = await session.context.newPage();
+  const listing = (await run({ type: "list_pages" })).value;
+  assert.equal(listing.pages[1].opener_page_id, null);
+  await main.close();
+  assert.equal(session.page, tab);
+  await tab.close();
+  const fresh = await run({ type: "list_pages" });
+  assert.equal(fresh.value.pages.length, 1);
+  assert.equal(fresh.current_url, "about:blank");
+  assert.notEqual(fresh.value.active_page_id, mainId);
+  assert.equal(session.page.context, main.context);
+});
+
+test("popup trigger timeout preserves the opener and pending popups", async (t) => {
+  const { worker, session, main, run, post } = await startPageSession(t);
+  const pending = await main.openPopup("https://example.com/pending");
+  worker.browsers[0].hooks.beforeOperation = async ({ kind }) => {
+    if (kind === "click") throw Object.assign(new Error("Timed out"), { name: "TimeoutError" });
+  };
+  const { error } = await post({ type: "wait_for_popup", selector: "#missing", timeout_ms: 200 });
+  assert.equal(error.code, "popup_timed_out");
+  assert.match(error.message, /200ms while clicking the popup trigger/);
+  assert.equal(session.page, main);
+  assert.equal(main.listenerCount("popup"), 1);
+  assert.equal((await run({ type: "wait_for_popup" })).current_url, pending.url());
+});
+
+test("a popup closed during the trigger click does not consume a later popup", async (t) => {
+  const { worker, main, session, run, post } = await startPageSession(t);
+  worker.browsers[0].hooks.beforeOperation = async ({ kind }) => {
+    if (kind !== "click") return;
+    const transient = await main.openPopup("https://example.com/transient");
+    await transient.close();
+    await main.openPopup("https://example.com/later");
+  };
+  const { error } = await post({ type: "wait_for_popup", selector: "#open" });
+  assert.equal(error.code, "page_closed");
+  assert.equal(session.page, main);
+  assert.equal(main.listenerCount("popup"), 1);
+  assert.equal((await run({ type: "wait_for_popup" })).current_url, "https://example.com/later");
+});
+
+test("a timeout or a closed opener leaves the session usable", async (t) => {
+  const { session, main, mainId, run, post } = await startPageSession(t);
+  main.waitForEvent = async (event, { timeout }) => {
+    assert.equal(event, "popup");
+    assert.ok(timeout > 0 && timeout <= 500);
+    throw Object.assign(new Error("Timed out"), { name: "TimeoutError" });
+  };
+  const wait = { type: "wait_for_popup", timeout_ms: 500 };
+  const { error } = await post(wait);
+  assert.equal(error.code, "popup_timed_out");
+  assert.match(error.message, /waiting for the popup to open/);
+  assert.equal(session.page, main);
+  main.waitForEvent = () => main.openPopup("https://example.com/late");
+  const popup = await run(wait);
+  assert.equal(popup.current_url, "https://example.com/late");
+  session.page.waitForEvent = async () => {
+    await session.page.close();
+    throw new Error("Target page, context or browser has been closed");
+  };
+  assert.equal((await post(wait)).error.code, "page_closed");
+  assert.equal((await run({ type: "list_pages" })).value.active_page_id, mainId);
 });
 
 test("browser command reload refreshes the current page", async () => {

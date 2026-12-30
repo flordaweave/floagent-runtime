@@ -27,8 +27,55 @@ async function post(path, extra = {}) {
   return body;
 }
 
-await post("/v1/session/start");
+async function run(command) {
+  const body = await post("/v1/commands", { command });
+  assert.equal(body.status, "ok", JSON.stringify(body));
+  return body.result;
+}
+
+async function checkPopups() {
+  const main = (await run({ type: "list_pages" })).value.active_page_id;
+  const missing = await post("/v1/commands", {
+    command: { type: "wait_for_popup", selector: "#missing", timeout_ms: 200 },
+  });
+  assert.equal(missing.error.code, "popup_timed_out");
+  assert.match(missing.error.message, /clicking the popup trigger/);
+  await run({
+    type: "evaluate",
+    expression: `(() => {
+      const button = document.body.appendChild(document.createElement("button"));
+      button.id = "open";
+      button.textContent = "Open";
+      button.onclick = () => {
+        const child = window.open("about:blank", "_blank");
+        child.document.body.innerHTML = '<input id="name">';
+      };
+      const link = document.body.appendChild(document.createElement("a"));
+      link.href = "about:blank";
+      link.target = "_blank";
+      link.textContent = "New tab";
+    })()`,
+  });
+  const popup = (await run({ type: "wait_for_popup", selector: "#open", timeout_ms: 5000 })).value;
+  assert.equal(popup.opener_page_id, main);
+  await run({ type: "fill", selector: "#name", value: "Alice" });
+  assert.equal((await run({ type: "evaluate", expression: 'document.querySelector("#name").value' })).value, "Alice");
+  await run({ type: "switch_page", page_id: main });
+  await run({ type: "click", selector: "a" });
+  assert.equal((await run({ type: "list_pages" })).value.active_page_id, main);
+  const tab = (await run({ type: "wait_for_popup", timeout_ms: 5000 })).value;
+  assert.equal(tab.opener_page_id, main);
+  assert.notEqual(tab.page_id, popup.page_id);
+  assert.equal((await run({ type: "close_page", page_id: popup.page_id })).value.page_id, tab.page_id);
+  assert.equal((await run({ type: "close_page", page_id: tab.page_id })).value.page_id, main);
+  assert.equal((await run({ type: "list_pages" })).value.pages.length, 1);
+}
+
+// The pool can assign several sessions as soon as /healthz starts responding,
+// while the worker is still importing Playwright or starting its display.
+const sibling = { task_id: "image-smoke-other", session_id: "image-smoke-other" };
 try {
+  await Promise.all([post("/v1/session/start"), post("/v1/session/start", sibling)]);
   const result = await post("/v1/commands", {
     command: { type: "evaluate", expression: "1 + 2" },
   });
@@ -62,10 +109,11 @@ try {
     },
   });
   assert.deepEqual(selected.result.value, [["proof.pdf", "application/pdf", "hello"]]);
+  await checkPopups();
   const exported = await post("/v1/storage-state/export");
   assert.ok(Array.isArray(exported.state.cookies));
   await post("/v1/storage-state/import", { state: exported.state });
-  console.log("Worker image smoke test passed: Chromium, screenshot, file input, and storage-state roundtrip.");
+  console.log("Worker image smoke test passed: Chromium, screenshot, file input, popups, and storage-state roundtrip.");
 } finally {
-  await post("/v1/session/stop");
+  await Promise.all([post("/v1/session/stop"), post("/v1/session/stop", sibling)]);
 }

@@ -664,8 +664,25 @@ const readLocalVfsBytes = async (api: string, rawPath: unknown): Promise<Uint8Ar
 
 const maxBrowserInputFilesBytes = 20 * 1024 * 1024;
 
-// Like agentd, replaces the workspace paths of `set_input_files` with the file contents.
+// Match agentd's BrowserCommand wire shape, including required page IDs and
+// omitted optional fields, before forwarding to the local worker.
 const resolveBrowserCommand = async (command: any) => {
+  if (command?.type === "switch_page" || command?.type === "close_page") {
+    if (typeof command.page_id !== "string" || !command.page_id.trim()) {
+      throw new TypeError(`${command.type} requires a non-empty page_id`);
+    }
+    return { type: command.type, page_id: command.page_id };
+  }
+  if (command?.type === "wait_for_popup") {
+    return {
+      type: command.type,
+      selector: command.selector ?? undefined,
+      timeout_ms: command.timeout_ms ?? undefined,
+    };
+  }
+  if (command?.type === "list_pages") {
+    return { type: command.type };
+  }
   if (command?.type !== "set_input_files") {
     return command;
   }
