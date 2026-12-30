@@ -646,14 +646,58 @@ const normalizeBrowserValueResponse = (response: any) => {
   return normalized;
 };
 
+const readLocalVfsBytes = async (api: string, rawPath: unknown): Promise<Uint8Array> => {
+  if (typeof rawPath !== "string") {
+    throw new TypeError(`${api} requires a string path`);
+  }
+  const value = rawPath.trim();
+  if (!isVfsPath(value)) {
+    throw new TypeError(`${api} requires a task:// or session:// VFS URI`);
+  }
+  const relative = value.replace(/^(task|session):\/\//, "").trim();
+  if (path.isAbsolute(relative) || relative.split(path.sep).includes("..")) {
+    throw new TypeError(`${api} rejects absolute paths and traversal`);
+  }
+  const root = resolveLocalVfsFilesystemPath(value.startsWith("task://") ? "task://" : "session://");
+  return new Uint8Array(await fs.promises.readFile(path.join(root, relative)));
+};
+
+const maxBrowserInputFilesBytes = 20 * 1024 * 1024;
+
+// Like agentd, replaces the workspace paths of `set_input_files` with the file contents.
+const resolveBrowserCommand = async (command: any) => {
+  if (command?.type !== "set_input_files") {
+    return command;
+  }
+  const { type, selector, paths, ...unknown } = command;
+  if (typeof selector !== "string" || !Array.isArray(paths) || Object.keys(unknown).length > 0) {
+    throw new TypeError("set_input_files requires only `selector` and `paths`");
+  }
+  const files: { name: string; data_base64: string }[] = [];
+  let total = 0;
+  for (const filePath of paths) {
+    const bytes = await readLocalVfsBytes("set_input_files", filePath);
+    total += bytes.length;
+    if (total > maxBrowserInputFilesBytes) {
+      throw new Error(`set_input_files accepts at most ${maxBrowserInputFilesBytes} bytes in total`);
+    }
+    files.push({
+      name: path.posix.basename(filePath.trim()),
+      data_base64: Buffer.from(bytes).toString("base64"),
+    });
+  }
+  return { type, selector, files };
+};
+
 const browserRun = async (command: unknown, options?: unknown) => {
   if (!localBrowserEnabled) {
     localBrowserDisabled("flo.browser.run");
   }
+  const resolved = await resolveBrowserCommand(command);
   return normalizeBrowserRunResponse(
     await localBrowserRequest("/v1/commands", {
       ...(options && typeof options === "object" && !Array.isArray(options) ? options : {}),
-      command,
+      command: resolved,
     }),
   );
 };
@@ -1984,21 +2028,7 @@ globalThis.__flo_runtime = {
   },
   file: createVfsFile,
   fs: {
-    readBytes: async (rawPath: string): Promise<Uint8Array> => {
-      if (typeof rawPath !== "string") {
-        throw new TypeError("flo.fs.readBytes requires a string path");
-      }
-      const value = rawPath.trim();
-      if (!isVfsPath(value)) {
-        throw new TypeError("flo.fs.readBytes requires a task:// or session:// VFS URI");
-      }
-      const relative = value.replace(/^(task|session):\/\//, "").trim();
-      if (path.isAbsolute(relative) || relative.split(path.sep).includes("..")) {
-        throw new TypeError("flo.fs.readBytes rejects absolute paths and traversal");
-      }
-      const root = resolveLocalVfsFilesystemPath(value.startsWith("task://") ? "task://" : "session://");
-      return new Uint8Array(await fs.promises.readFile(path.join(root, relative)));
-    },
+    readBytes: (rawPath: string): Promise<Uint8Array> => readLocalVfsBytes("flo.fs.readBytes", rawPath),
   },
   browser: {
     run: browserRun,

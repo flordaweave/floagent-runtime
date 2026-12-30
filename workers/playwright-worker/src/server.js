@@ -816,6 +816,26 @@ export function createPlaywrightWorker(options = {}) {
     return null;
   }
 
+  function inputFilePayloads(files) {
+    const valid =
+      Array.isArray(files) &&
+      files.every(
+        (file) => file && typeof file.name === "string" && typeof file.data_base64 === "string",
+      );
+    if (!valid) {
+      throw new WorkerError(
+        "invalid_request",
+        "set_input_files requires `files` with `name` and `data_base64`",
+        { statusCode: 400 },
+      );
+    }
+    // Playwright infers the MIME type from the name.
+    return files.map((file) => ({
+      name: file.name,
+      buffer: Buffer.from(file.data_base64, "base64"),
+    }));
+  }
+
   async function executeCommand(session, command) {
     switch (command.type) {
       case "goto":
@@ -847,6 +867,11 @@ export function createPlaywrightWorker(options = {}) {
         return { current_url: await currentUrl(session) };
       case "select":
         await session.page.locator(command.selector).selectOption(command.values);
+        return { current_url: await currentUrl(session) };
+      case "set_input_files":
+        await session.page
+          .locator(command.selector)
+          .setInputFiles(inputFilePayloads(command.files));
         return { current_url: await currentUrl(session) };
       case "wait_for":
         if (command.selector) {

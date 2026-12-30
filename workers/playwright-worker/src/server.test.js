@@ -44,6 +44,11 @@ class FakeLocator {
     this.page.selected.set(this.selector, values);
   }
 
+  async setInputFiles(files) {
+    await this.page.beforeOperation("set_input_files");
+    this.page.inputFiles.set(this.selector, files);
+  }
+
   async waitFor() {
     await this.page.beforeOperation("wait_for");
   }
@@ -104,6 +109,7 @@ class FakePage extends EventEmitter {
     this.sessionStorageMap = new Map();
     this.values = new Map();
     this.selected = new Map();
+    this.inputFiles = new Map();
     this.attributes = new Map();
     this.textBySelector = new Map();
     this.visibleSelectors = new Set();
@@ -527,6 +533,41 @@ test("browser disconnect returns a retryable command error and recreates lazily"
 
     assert.equal(restarted.response.status, 200);
     assert.equal(worker.launchCalls.length, 2);
+  } finally {
+    await worker.close();
+  }
+});
+
+test("set_input_files decodes the files and rejects malformed ones", async () => {
+  let page;
+  const worker = await startWorker({
+    browserHook(browser) {
+      browser.hooks.beforeOperation = async (operation) => {
+        page = operation.page;
+      };
+    },
+  });
+  const setFiles = (files) =>
+    postJson(worker.baseUrl, "/v1/commands", {
+      task_id: "task-a",
+      session_id: "session-a",
+      command: { type: "set_input_files", selector: "input", files },
+    });
+  try {
+    const bytes = Buffer.from([0, 159, 255]);
+    const set = await setFiles([{ name: "proof.pdf", data_base64: bytes.toString("base64") }]);
+    assert.equal(set.body.status, "ok");
+    assert.deepEqual(page.inputFiles.get("input"), [{ name: "proof.pdf", buffer: bytes }]);
+
+    for (const files of [undefined, [{ name: "proof.pdf" }], [null]]) {
+      const rejected = await setFiles(files);
+      assert.equal(rejected.body.status, "error");
+      assert.equal(rejected.body.error.code, "invalid_request");
+    }
+
+    const cleared = await setFiles([]);
+    assert.equal(cleared.body.status, "ok");
+    assert.deepEqual(page.inputFiles.get("input"), []);
   } finally {
     await worker.close();
   }

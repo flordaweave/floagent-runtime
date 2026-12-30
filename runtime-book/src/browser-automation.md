@@ -21,6 +21,7 @@ Use `flo.browser` to drive a host-managed browser session from a script tool.
 - `click`
 - `press`
 - `select`
+- `set_input_files`
 - `wait_for`
 - `extract`
 - `evaluate`
@@ -41,6 +42,26 @@ const shot = await flo.browser.run({
   full_page: true,
 });
 ```
+
+## Uploading Files
+
+`set_input_files` puts workspace files into an `<input type="file">`:
+
+```ts
+await flo.browser.run({
+  type: "set_input_files",
+  selector: 'input[type="file"]',
+  paths: ["task://artifacts/invoice.pdf", "task://artifacts/packing-list.xlsx"],
+});
+```
+
+- `selector` must match the file input itself, not the button that opens the file picker. The input may be hidden. CSS selectors reach into open shadow roots.
+- `paths` must be `task://` or `session://` files, at most 20 MiB in total.
+- The files replace the current selection. An empty `paths` clears it.
+- The page sees each file's base name and infers its type from the extension.
+- The command returns once the files are selected. If the page uploads them right away, wait for it to finish before you submit the form.
+
+A [service](services.md) handler runs in its own task, so it cannot read its caller's `task://` or `session://` files. Upload the file with `media_push_vfs` in the caller, pass the `media_id` and filename to the service, and save it with `media_fetch` in the handler.
 
 ## Required Checks
 

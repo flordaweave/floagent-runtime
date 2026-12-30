@@ -694,6 +694,17 @@ declare module "flo:runtime" {
     values: string[];
   }
 
+  interface FloBrowserSetInputFilesCommand {
+    type: "set_input_files";
+    /** Must match the `<input type="file">` itself. CSS selectors reach into open shadow roots. */
+    selector: string;
+    /**
+     * `task://` or `session://` files, at most 20 MiB in total. They replace the current
+     * selection; an empty list clears it. The page sees each file's base name.
+     */
+    paths: string[];
+  }
+
   interface FloBrowserWaitForCommand {
     type: "wait_for";
     selector?: string;
@@ -727,6 +738,7 @@ declare module "flo:runtime" {
     | FloBrowserClickCommand
     | FloBrowserPressCommand
     | FloBrowserSelectCommand
+    | FloBrowserSetInputFilesCommand
     | FloBrowserWaitForCommand
     | FloBrowserExtractCommand
     | FloBrowserEvaluateCommand
